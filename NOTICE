@@ -1,0 +1,7 @@
+The adapter, search tool, topic tool, and attachment tool were copied from
+NousResearch/hermes-agent pull request #3335 at commit 7ffc73576da5109d82a6ed1ed5f0702279115a65
+(plugins/platforms/zulip/). That code is MIT, copyright Nous Research and the
+PR contributors (principally Nicolas Embleton).
+
+This repository packages that adapter as a standalone Hermes platform plugin.
+It is not part of hermes-agent and not an official Nous plugin.
