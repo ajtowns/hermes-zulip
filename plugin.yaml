@@ -14,6 +14,10 @@ provides_tools:
   - zulip_search_messages
   - zulip_send_topic_message
   - zulip_download_attachment
+  - zulip_list_topics
+  - zulip_rename_topic
+  - zulip_move_message
+  - zulip_resolve_topic
 provides_hooks: []
 requires_env:
   - name: ZULIP_SITE_URL

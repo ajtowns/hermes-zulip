@@ -6,11 +6,15 @@ session. Replies, uploads, typing, approval buttons, and clarify buttons go
 back through the Zulip REST API. The bot holds a long-poll event queue while
 the gateway is running.
 
-Three tools register with the agent when the plugin is enabled:
+Tools that register with the agent when the plugin is enabled:
 
 - `zulip_search_messages` — search the organization the bot can see
 - `zulip_send_topic_message` — post to a stream topic, creating it if needed
 - `zulip_download_attachment` — download a file from a message in the current conversation
+- `zulip_list_topics` — topic names in a channel, and each topic's newest message id
+- `zulip_rename_topic` — rename a whole topic; refuses a name already in use
+- `zulip_move_message` — move one message; an existing destination is allowed
+- `zulip_resolve_topic` — add or remove the `✔ ` resolved prefix
 
 The adapter was copied from [hermes-agent#3335](https://github.com/NousResearch/hermes-agent/pull/3335)
 at `7ffc73576d`. See `NOTICE`. It is not an official Nous plugin.

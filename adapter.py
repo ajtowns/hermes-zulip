@@ -2942,7 +2942,9 @@ def register(ctx) -> None:
     from .search_tool import register_zulip_search_tool
     from .attachments import register_zulip_attachment_tool
     from .topic_tool import register_zulip_topic_message_tool
+    from .topic_edit import register_zulip_topic_edit_tools
 
     register_zulip_search_tool(ctx)
     register_zulip_attachment_tool(ctx)
     register_zulip_topic_message_tool(ctx)
+    register_zulip_topic_edit_tools(ctx)

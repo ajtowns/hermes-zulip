@@ -15,12 +15,17 @@ def test_plugin_yaml_names_the_catalog_key_and_tools():
         "zulip_search_messages",
         "zulip_send_topic_message",
         "zulip_download_attachment",
+        "zulip_list_topics",
+        "zulip_rename_topic",
+        "zulip_move_message",
+        "zulip_resolve_topic",
     ):
         assert tool in text
 
 
-def test_register_uses_the_platform_name_config_already_has():
+def test_register_wires_topic_edit_tools():
     text = (ROOT / "adapter.py").read_text()
+    assert "register_zulip_topic_edit_tools(ctx)" in text
     assert 'name="zulip"' in text
     assert "check_fn=zulip_sdk_importable" in text
     assert "pip install 'hermes-agent[zulip]'" not in text
