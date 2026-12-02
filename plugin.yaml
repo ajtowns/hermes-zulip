@@ -37,14 +37,6 @@ optional_env:
     description: "Allow any Zulip user to talk to the bot (dev only)"
     prompt: "Allow all users? (true/false)"
     password: false
-  - name: ZULIP_DEFAULT_STREAM
-    description: "DEPRECATED — use ZULIP_HOME_CHANNEL (<stream>:<topic>) instead. Legacy default stream for outbound messages"
-    prompt: "Default stream"
-    password: false
-  - name: ZULIP_HOME_TOPIC
-    description: "DEPRECATED — use ZULIP_HOME_CHANNEL (<stream>:<topic>) instead. Legacy default topic for cron and notification delivery"
-    prompt: "Home topic"
-    password: false
   - name: ZULIP_HOME_CHANNEL
     description: "Home stream or stream:topic for cron and notification delivery"
     prompt: "Home channel"

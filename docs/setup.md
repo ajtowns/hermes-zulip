@@ -174,12 +174,8 @@ Optional settings in `~/.hermes/.env`:
 # Allow all users without an allowlist (NOT recommended for bots with terminal access)
 # ZULIP_ALLOW_ALL_USERS=true
 
-# Default stream for outbound messages (DEPRECATED — set ZULIP_HOME_CHANNEL=general:topic instead)
-ZULIP_DEFAULT_STREAM=general
-
-# Home topic for cron/reminder delivery when ZULIP_HOME_CHANNEL is not set
-# (DEPRECATED — fold it into ZULIP_HOME_CHANNEL=general:notifications instead)
-# ZULIP_HOME_TOPIC=notifications
+# Home channel for cron/reminder delivery (stream:topic)
+# ZULIP_HOME_CHANNEL=general:notifications
 
 # Mention gating (default: true)
 # ZULIP_REQUIRE_MENTION=false
@@ -268,15 +264,6 @@ ZULIP_HOME_CHANNEL=general:notifications
 ```
 
 The format is `stream_name:topic`. Hermes resolves the stream name to the correct Zulip stream ID before sending, so manual config stays human-readable.
-
-Or use separate variables (both deprecated — they only compose a `stream:topic` home channel; they will be removed in a future release):
-
-```bash
-ZULIP_DEFAULT_STREAM=general
-ZULIP_HOME_TOPIC=notifications
-```
-
-`ZULIP_HOME_CHANNEL` takes precedence when both forms are set.
 
 ## Known Core Follow-Ups
 

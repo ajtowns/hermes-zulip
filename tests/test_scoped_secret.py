@@ -106,7 +106,12 @@ class ScopedSecretTests(unittest.TestCase):
             self.assertIsNone(os.environ.get("ZULIP_API_KEY"))
             self.assertIsNone(os.environ.get("ZULIP_SITE_URL"))
             self.assertEqual(extra["site_url"], "https://secondary.example")
-            self.assertNotIn("api_key", extra)
+            self.assertEqual(extra["api_key"], "secondary-key")
+            reset_secret_scope(token)
+            token = set_secret_scope({"ZULIP_API_KEY": "scoped-key", "ZULIP_HOME_CHANNEL": "99:Hermes"})
+            seed = adapter._env_enablement()
+            self.assertNotIn("site_url", seed or {})
+            self.assertNotIn("bot_email", seed or {})
         finally:
             reset_multiplex_context(mux)
             reset_secret_scope(token)

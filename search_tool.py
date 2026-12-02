@@ -57,7 +57,13 @@ def _get_zulip_credentials(platform_config: Any = None) -> tuple[str, str, str]:
         extra = platform_config.extra or {}
         site_url = site_url or str(extra.get("site_url") or "").rstrip("/")
         bot_email = bot_email or str(extra.get("bot_email") or "")
-        api_key = api_key or (platform_config.token or platform_config.api_key or "")
+        api_key = api_key or str(
+            platform_config.token
+            or platform_config.api_key
+            or extra.get("api_key")
+            or extra.get("token")
+            or ""
+        )
 
     return site_url, bot_email, api_key
 

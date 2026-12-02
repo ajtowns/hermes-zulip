@@ -13,8 +13,6 @@ Environment variables:
     ZULIP_API_KEY            Bot's API key (from Zulip bot settings)
     ZULIP_ALLOWED_USERS      Comma-separated email addresses
     ZULIP_ALLOW_ALL_USERS    If "true", allow all Zulip users (skip allowlist)
-    ZULIP_DEFAULT_STREAM     Default stream for outbound messages
-    ZULIP_HOME_TOPIC         Default topic for cron/notification delivery
     ZULIP_HOME_CHANNEL       Home stream:topic for cron/notification delivery
     ZULIP_CERT_BUNDLE        Path to a CA bundle for self-hosted/self-signed TLS
     ZULIP_ALLOW_INSECURE     If "true", disable TLS verification (dev only)
@@ -47,10 +45,13 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
-from gateway.platforms._shared import yaml_env_setter as _yaml_env_setter
+from gateway.platforms._shared import (
+    apply_yaml_bridge,
+    seed_extra_from_env,
+)
 
-from .credentials import zulip_secret as _zsecret
 from .attachments import download_zulip_upload, extract_upload_paths
+from .credentials import config_flag, config_number, config_text
 
 logger = logging.getLogger(__name__)
 
@@ -600,10 +601,9 @@ def check_zulip_requirements(config: Optional[PlatformConfig] = None) -> bool:
     ``zulip_sdk_importable``, which must stay a passive import probe.
     """
     extra = config.extra if config else {}
-    configured_key = (config.token or config.api_key) if config else ""
-    api_key = configured_key or _zsecret("ZULIP_API_KEY", "")
-    email = extra.get("bot_email") or _zsecret("ZULIP_BOT_EMAIL", "")
-    site = extra.get("site_url") or _zsecret("ZULIP_SITE_URL", "")
+    api_key = config_text(extra, "api_key", "ZULIP_API_KEY") or _configured_api_key(config)
+    email = config_text(extra, "bot_email", "ZULIP_BOT_EMAIL")
+    site = config_text(extra, "site_url", "ZULIP_SITE_URL")
 
     if not api_key:
         logger.debug("Zulip: ZULIP_API_KEY not set")
@@ -649,44 +649,25 @@ class ZulipAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("zulip"))
 
-        self._site_url: str = (
-            config.extra.get("site_url", "")
-            or _zsecret("ZULIP_SITE_URL", "")
-        ).rstrip("/")
-        self._bot_email: str = (
-            config.extra.get("bot_email", "")
-            or _zsecret("ZULIP_BOT_EMAIL", "")
-        )
+        self._site_url: str = config_text(config.extra, "site_url", "ZULIP_SITE_URL").rstrip("/")
+        self._bot_email: str = config_text(config.extra, "bot_email", "ZULIP_BOT_EMAIL")
         self._api_key: str = (
-            config.token
-            or config.api_key
-            or _zsecret("ZULIP_API_KEY", "")
+            config_text(config.extra, "api_key", "ZULIP_API_KEY")
+            or _configured_api_key(config)
         )
         # The multiplex credential scanner hashes adapter.token. The key often
         # lives only in ZULIP_API_KEY, so mirror it here instead of patching core.
         if self._api_key and not getattr(self, "token", None):
             self.token = self._api_key
-        self._cert_bundle: str = _zsecret("ZULIP_CERT_BUNDLE", "")
-        self._allow_insecure: bool = _zsecret(
-            "ZULIP_ALLOW_INSECURE", "false"
-        ).lower() in ("true", "1", "yes")
+        self._cert_bundle: str = config_text(config.extra, "cert_bundle", "ZULIP_CERT_BUNDLE")
+        self._allow_insecure: bool = config_flag(config.extra, "allow_insecure", "ZULIP_ALLOW_INSECURE", False)
         self._streaming_edits_warning_logged = False
-        # Rewrite common LaTeX delimiters to Zulip KaTeX before send.
-        # config.extra["convert_math"] wins when present; else env
-        # ZULIP_CONVERT_MATH (default on).
-        if "convert_math" in config.extra:
-            self._convert_math = bool(config.extra.get("convert_math"))
-        else:
-            self._convert_math = _zsecret(
-                "ZULIP_CONVERT_MATH", "true"
-            ).lower() in ("true", "1", "yes")
+        self._convert_math = config_flag(config.extra, "convert_math", "ZULIP_CONVERT_MATH", True)
 
-        # Mention gating configuration (follows Discord's pattern).
-        self._require_mention: bool = _zsecret(
-            "ZULIP_REQUIRE_MENTION", "true"
-        ).lower() not in ("false", "0", "no")
+        # Default on. Same opt-out set as Mattermost.
+        self._require_mention: bool = config_flag(config.extra, "require_mention", "ZULIP_REQUIRE_MENTION", True)
 
-        free_streams_raw = _zsecret("ZULIP_FREE_RESPONSE_STREAMS", "")
+        free_streams_raw = config_text(config.extra, "free_response_streams", "ZULIP_FREE_RESPONSE_STREAMS")
         self._free_response_streams: set = {
             s.strip().lower()
             for s in free_streams_raw.split(",")
@@ -697,16 +678,7 @@ class ZulipAdapter(BasePlatformAdapter):
         # the last N messages from that stream+topic via Zulip's /messages API
         # and inject them as context before the user's message.  Survives
         # disconnects — the bot uses Zulip as the source of truth.
-        try:
-            self._context_depth: int = max(
-                0,
-                int(
-                    config.extra.get("context_depth")
-                    or _zsecret("ZULIP_CONTEXT_DEPTH", "0")
-                ),
-            )
-        except (TypeError, ValueError):
-            self._context_depth = 0
+        self._context_depth: int = config_number(config.extra, "context_depth", "ZULIP_CONTEXT_DEPTH", 0, min=0)
 
         # Missed-message catch-up (opt-in, default OFF).
         #
@@ -726,27 +698,17 @@ class ZulipAdapter(BasePlatformAdapter):
         # Default OFF on purpose: enabling it on a bot that has been offline for
         # a while replays the accumulated backlog (bounded by the per-stream
         # cap), which is usually surprising.  Opt in deliberately.
-        self._catchup_enabled: bool = (
-            str(config.extra.get("catchup_enabled", "")).lower()
-            in ("true", "1", "yes")
-            or _zsecret("ZULIP_CATCHUP", "false").lower()
-            in ("true", "1", "yes")
-        )
+        # YAML key is catchup_enabled; the env var is ZULIP_CATCHUP.
+        self._catchup_enabled: bool = config_flag(config.extra, "catchup_enabled", "ZULIP_CATCHUP", False)
         # Per-stream cap on messages replayed per (re-)register — bounds the
         # backlog a long downtime can produce.
-        try:
-            self._catchup_max_messages: int = max(
-                1,
-                int(
-                    config.extra.get("catchup_max_messages")
-                    or _zsecret(
-                        "ZULIP_CATCHUP_MAX_MESSAGES",
-                        str(_CATCHUP_DEFAULT_MAX_MESSAGES),
-                    )
-                ),
-            )
-        except (TypeError, ValueError):
-            self._catchup_max_messages = _CATCHUP_DEFAULT_MAX_MESSAGES
+        self._catchup_max_messages: int = config_number(
+            config.extra,
+            "catchup_max_messages",
+            "ZULIP_CATCHUP_MAX_MESSAGES",
+            _CATCHUP_DEFAULT_MAX_MESSAGES,
+            min=1
+        )
 
         # Background thread running the event queue. ``_event_generation``
         # fences callbacks so a leftover SDK poll cannot dispatch after
@@ -2705,116 +2667,87 @@ class ZulipAdapter(BasePlatformAdapter):
         }
 
 
+def _configured_api_key(config: Optional[PlatformConfig]) -> str:
+    """Key from the platform config, not the secret scope.
+
+    A top-level ``zulip:`` block's ``api_key`` is a typed field, so the core
+    bridge does not copy it onto ``PlatformConfig.api_key``. The YAML hook
+    puts it in ``extra`` instead. Under a multiplexed secondary profile the
+    env write is skipped, so this is the only config channel.
+    """
+    if config is None:
+        return ""
+    extra = getattr(config, "extra", None) or {}
+    return str(
+        getattr(config, "token", None)
+        or getattr(config, "api_key", None)
+        or extra.get("api_key")
+        or extra.get("token")
+        or ""
+    ).strip()
+
+
 def _zulip_configured(config: PlatformConfig) -> bool:
     extra = getattr(config, "extra", {}) or {}
     return bool(
-        extra.get("site_url")
-        and extra.get("bot_email")
+        config_text(extra, "site_url", "ZULIP_SITE_URL")
+        and config_text(extra, "bot_email", "ZULIP_BOT_EMAIL")
         and (
-            getattr(config, "token", None)
-            or getattr(config, "api_key", None)
-            or _zsecret("ZULIP_API_KEY", "").strip()
+            config_text(extra, "api_key", "ZULIP_API_KEY")
+            or _configured_api_key(config)
         )
     )
 
 
+_ENV_SEED = (
+    ("ZULIP_SITE_URL", "site_url", None),
+    ("ZULIP_BOT_EMAIL", "bot_email", None),
+    ("ZULIP_CATCHUP", "catchup_enabled", None),
+    ("ZULIP_CATCHUP_MAX_MESSAGES", "catchup_max_messages", None),
+)
+
+_YAML_BRIDGE = (
+    ("site_url", "ZULIP_SITE_URL", "str"),
+    ("bot_email", "ZULIP_BOT_EMAIL", "str"),
+    ("api_key", "ZULIP_API_KEY", "str"),
+    ("token", "ZULIP_API_KEY", "str"),
+    ("cert_bundle", "ZULIP_CERT_BUNDLE", "str"),
+    ("allow_insecure", "ZULIP_ALLOW_INSECURE", "str"),
+    ("require_mention", "ZULIP_REQUIRE_MENTION", "str"),
+    ("free_response_streams", "ZULIP_FREE_RESPONSE_STREAMS", "str"),
+    ("context_depth", "ZULIP_CONTEXT_DEPTH", "str"),
+    ("convert_math", "ZULIP_CONVERT_MATH", "str"),
+    ("catchup_enabled", "ZULIP_CATCHUP", "str"),
+    ("catchup_max_messages", "ZULIP_CATCHUP_MAX_MESSAGES", "str"),
+)
+
+
 def _env_enablement() -> Optional[dict]:
     """Seed PlatformConfig.extra/home_channel from ZULIP_* env vars."""
-    api_key = _zsecret("ZULIP_API_KEY", "").strip()
-    bot_email = _zsecret("ZULIP_BOT_EMAIL", "").strip()
-    site_url = _zsecret("ZULIP_SITE_URL", "").strip()
-    default_stream = _zsecret("ZULIP_DEFAULT_STREAM", "").strip()
-    home_topic = _zsecret("ZULIP_HOME_TOPIC", "").strip()
-    home_channel = _zsecret("ZULIP_HOME_CHANNEL", "").strip()
-
-    for legacy, value in (("ZULIP_DEFAULT_STREAM", default_stream), ("ZULIP_HOME_TOPIC", home_topic)):
-        if value:
-            logger.warning(
-                "%s is deprecated and will be removed in a future release; "
-                "set ZULIP_HOME_CHANNEL=<stream>:<topic> instead",
-                legacy,
-            )
-
-    if not any([api_key, bot_email, site_url, default_stream, home_topic, home_channel]):
-        return None
-
-    if api_key and not bot_email:
-        logger.warning("ZULIP_API_KEY set but ZULIP_BOT_EMAIL is missing")
-    if api_key and not site_url:
-        logger.warning("ZULIP_API_KEY set but ZULIP_SITE_URL is missing")
-
-    seed: dict[str, Any] = {
-        "site_url": site_url,
-        "bot_email": bot_email,
-    }
-    if default_stream:
-        seed["default_stream"] = default_stream
-    if home_topic:
-        seed["home_topic"] = home_topic
-    catchup = _zsecret("ZULIP_CATCHUP", "").strip()
-    if catchup:
-        seed["catchup_enabled"] = catchup
-    catchup_max = _zsecret("ZULIP_CATCHUP_MAX_MESSAGES", "").strip()
-    if catchup_max:
-        seed["catchup_max_messages"] = catchup_max
-
-    home_chat_id = home_channel
-    if not home_chat_id and default_stream and home_topic:
-        home_chat_id = default_stream
-    if home_topic and home_chat_id and ":" not in home_chat_id:
-        home_chat_id = f"{home_chat_id}:{home_topic}"
-    if home_chat_id:
-        seed["home_channel"] = {
-            "chat_id": home_chat_id,
-            "name": _zsecret("ZULIP_HOME_CHANNEL_NAME", "Home"),
-        }
-
-    return seed
+    return seed_extra_from_env(_ENV_SEED, home_env="ZULIP_HOME_CHANNEL") or None
 
 
 def _apply_yaml_config(yaml_cfg: dict, zulip_cfg: dict) -> Optional[dict]:
     """Translate config.yaml ``zulip:`` keys into extras, and into env when safe.
 
-    Env vars keep precedence. ``yaml_env_setter`` writes ``os.environ`` only
-    when the var is unset, and never under a multiplexed secondary profile
-    (that write would pin the secondary's values process-wide). Returned
-    values are merged into ``PlatformConfig.extra``.
+    ``apply_yaml_bridge`` writes ``os.environ`` only when the var is unset, and
+    never under a multiplexed secondary profile. A YAML ``token`` is copied
+    onto ``extra["api_key"]`` because core does not copy a top-level api_key
+    onto ``PlatformConfig``.
     """
-    extra: dict[str, Any] = {}
-    set_env = _yaml_env_setter()
-
-    def _string_key(key: str, env_name: str) -> None:
-        value = zulip_cfg.get(key)
-        if value is None:
-            return
-        text = str(value).strip()
-        if text:
-            set_env(env_name, text)
-        if text and key not in {"api_key", "token"}:
-            extra[key] = text
-
-    _string_key("site_url", "ZULIP_SITE_URL")
-    _string_key("bot_email", "ZULIP_BOT_EMAIL")
-    # Accept either key name in YAML; PlatformConfig.from_dict handles token
-    # natively, while this env bridge lets the adapter and search tool continue
-    # to work in env-driven paths.
-    _string_key("api_key", "ZULIP_API_KEY")
-    _string_key("token", "ZULIP_API_KEY")
-    _string_key("default_stream", "ZULIP_DEFAULT_STREAM")
-    _string_key("home_topic", "ZULIP_HOME_TOPIC")
-    if extra.get("default_stream") or extra.get("home_topic"):
-        logger.warning(
-            "zulip: default_stream/home_topic are deprecated and will be removed in a "
-            "future release; set home_channel: \"<stream>:<topic>\" instead"
-        )
-    _string_key("cert_bundle", "ZULIP_CERT_BUNDLE")
-    _string_key("allow_insecure", "ZULIP_ALLOW_INSECURE")
-    _string_key("require_mention", "ZULIP_REQUIRE_MENTION")
-    _string_key("free_response_streams", "ZULIP_FREE_RESPONSE_STREAMS")
-    _string_key("context_depth", "ZULIP_CONTEXT_DEPTH")
-    _string_key("catchup_enabled", "ZULIP_CATCHUP")
-    _string_key("catchup_max_messages", "ZULIP_CATCHUP_MAX_MESSAGES")
-
+    extra = apply_yaml_bridge(zulip_cfg or {}, _YAML_BRIDGE)
+    if not extra:
+        return None
+    token = extra.get("token")
+    if token not in (None, "") and extra.get("api_key") in (None, ""):
+        extra["api_key"] = token
+    for key, value in list(extra.items()):
+        if isinstance(value, str):
+            extra[key] = value.strip()
+        elif isinstance(value, bool):
+            extra[key] = "true" if value else "false"
+        else:
+            extra[key] = str(value).strip()
     return extra or None
 
 
@@ -2957,8 +2890,6 @@ def interactive_setup() -> None:
     _prompt("ZULIP_SITE_URL", "Zulip site URL")
     _prompt("ZULIP_BOT_EMAIL", "Bot email")
     _prompt("ZULIP_API_KEY", "Bot API key", secret=True)
-    _prompt("ZULIP_DEFAULT_STREAM", "Default stream (optional)")
-    _prompt("ZULIP_HOME_TOPIC", "Home topic for cron delivery (optional)")
     _prompt("ZULIP_HOME_CHANNEL", "Home stream or stream:topic (optional)")
     _prompt("ZULIP_ALLOWED_USERS", "Allowed user emails (comma-separated; blank=skip)")
     print("Done. Run `hermes gateway status` to verify Zulip configuration.")
