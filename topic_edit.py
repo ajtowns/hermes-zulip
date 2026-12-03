@@ -6,6 +6,8 @@ import json
 import logging
 from typing import Any, Optional
 
+from .topic_sessions import default_path, follow_anchor, rename_topic
+
 logger = logging.getLogger(__name__)
 
 # Zulip's resolved state is this prefix on the topic name. U+2714, one space.
@@ -14,10 +16,8 @@ _EMPTY_TOPICS = frozenset({"", "(no topic)"})
 _COUNT_PAGE = 5000
 
 SESSION_NOTE = (
-    "The Hermes session key is stream_id:topic, so this turn's session is "
-    "unchanged and the next message in the new topic is a different session. "
-    "A reply still sent to the old topic name recreates that topic as a "
-    "one-message topic."
+    "The session key does not include the topic name. The stored topic name "
+    "is now the new name, and the reply is sent to that name."
 )
 
 
@@ -614,27 +614,78 @@ def _handle_list(args, **_kw):
     return zulip_list_topics(stream=args.get("stream"))
 
 
+def _remember_rename(raw: str) -> None:
+    """The reply trusts the stored topic name, so the table has to move first."""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not payload.get("success") or payload.get("noop"):
+        return
+    stream_id = payload.get("stream_id")
+    old_topic = payload.get("old_topic")
+    new_topic = payload.get("new_topic")
+    if stream_id is None or not old_topic or not new_topic:
+        return
+    try:
+        changed = rename_topic(default_path(), int(stream_id), str(old_topic), str(new_topic))
+    except Exception:
+        logger.warning("zulip topic table was not updated after rename", exc_info=True)
+        return
+    if not changed:
+        logger.warning(
+            "zulip topic table has no session for %r in stream %s; a reply may go to the old name",
+            old_topic, stream_id,
+        )
+    else:
+        logger.info("zulip topic table: %d row(s) %r -> %r", changed, old_topic, new_topic)
+
+
+def _remember_move(raw: str) -> None:
+    """Moving the anchor message moves that session. Any other message does not."""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    if not payload.get("success") or payload.get("noop"):
+        return
+    message_id = payload.get("message_id")
+    new_topic = payload.get("new_topic")
+    if message_id is None or not new_topic:
+        return
+    try:
+        follow_anchor(default_path(), int(message_id), str(new_topic))
+    except Exception:
+        logger.warning("zulip topic table was not updated after move", exc_info=True)
+
+
 def _handle_rename(args, **_kw):
-    return zulip_rename_topic(
+    raw = zulip_rename_topic(
         name=args.get("name"),
         stream=args.get("stream"),
         topic=args.get("topic"),
     )
+    _remember_rename(raw)
+    return raw
 
 
 def _handle_move(args, **_kw):
-    return zulip_move_message(
+    raw = zulip_move_message(
         message_id=args.get("message_id"),
         topic=args.get("topic"),
     )
+    _remember_move(raw)
+    return raw
 
 
 def _handle_resolve(args, **_kw):
-    return zulip_resolve_topic(
+    raw = zulip_resolve_topic(
         resolved=args.get("resolved"),
         stream=args.get("stream"),
         topic=args.get("topic"),
     )
+    _remember_rename(raw)
+    return raw
 
 
 def register_zulip_topic_edit_tools(ctx) -> None:

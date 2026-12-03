@@ -52,6 +52,18 @@ from gateway.platforms._shared import (
 
 from .attachments import download_zulip_upload, extract_upload_paths
 from .credentials import client_tls_kwargs, config_flag, config_number, config_text, httpx_verify
+from .topic_sessions import (
+    ANCHOR_EMOJI_CODE,
+    ANCHOR_EMOJI_NAME,
+    default_path,
+    find_key,
+    find_topic,
+    parse_session_key,
+    path_for,
+    relocate_target,
+    resolve_inbound,
+    set_anchor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -750,6 +762,18 @@ class ZulipAdapter(BasePlatformAdapter):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._event_futures: set[Any] = set()
 
+        # The gateway serves several profiles from one process. This adapter is
+        # built inside its own profile's scope, but its sends run outside it,
+        # where get_hermes_home() is the launch home. Record the owning home so
+        # the topic table stays per profile.
+        try:
+            from hermes_constants import get_hermes_home
+
+            self._topic_home: Optional[Path] = get_hermes_home()
+        except Exception:
+            logger.debug("Zulip: could not resolve the owning home", exc_info=True)
+            self._topic_home = None
+
         # Bot identity (resolved on connect)
         self._bot_user_id: int = -1
         self._bot_full_name: str = ""
@@ -954,6 +978,168 @@ class ZulipAdapter(BasePlatformAdapter):
         self._mark_disconnected()
         logger.info("Zulip: disconnected")
 
+    def _topic_table_path(self):
+        try:
+            home = self._topic_home
+            if home is None:
+                return default_path()
+            return path_for(home)
+        except Exception:
+            logger.debug("Zulip: topic table unavailable", exc_info=True)
+            return None
+
+    def _stored_topic_chat_id(self, chat_id: str) -> str:
+        """A minted session key posts to the topic name stored for it."""
+        path = self._topic_table_path()
+        if path is None:
+            logger.info("Zulip[trace] send chat_id=%r: no table path", chat_id)
+            return chat_id
+        row = find_key(path, chat_id)
+        if row is None:
+            logger.info(
+                "Zulip[trace] send chat_id=%r: no row in %s (home=%s)",
+                chat_id, path, self._topic_home,
+            )
+            return chat_id
+        target = _build_stream_chat_id(int(row["stream_id"]), str(row["topic"]))
+        logger.info("Zulip[trace] send chat_id=%r: row topic=%r -> %r", chat_id, row["topic"], target)
+        return target
+
+    def _is_tracked_session(self, chat_id: str) -> bool:
+        path = self._topic_table_path()
+        return path is not None and find_key(path, chat_id) is not None
+
+    def _delivery_chat_id(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> str:
+        stored = self._stored_topic_chat_id(chat_id)
+        if stored != chat_id:
+            return stored
+        adjusted = self._metadata_adjusted_chat_id(chat_id, metadata)
+        if adjusted != chat_id:
+            logger.info(
+                "Zulip[trace] send chat_id=%r: metadata path %r -> %r",
+                chat_id, sorted(metadata or {}), adjusted,
+            )
+        return adjusted
+
+    async def _relocate_if_renamed(self, chat_id: str, message_id: int, posted_topic: str) -> None:
+        """Move a message we just posted if a rename landed after we chose its topic.
+
+        ``change_all`` moves what exists when it runs, so a send that raced it can
+        leave a message behind in the old name and recreate that topic.
+        """
+        path = self._topic_table_path()
+        if path is None or self._client is None:
+            return
+        target = relocate_target(path, chat_id, posted_topic)
+        if target is None:
+            return
+        try:
+            result = await asyncio.to_thread(
+                self._client.update_message,
+                {
+                    "message_id": int(message_id),
+                    "subject": target,
+                    "propagate_mode": "change_one",
+                    "send_notification_to_old_thread": "false",
+                    "send_notification_to_new_thread": "false",
+                },
+            )
+        except Exception:
+            logger.warning("Zulip: could not move %s into %r", message_id, target, exc_info=True)
+            return
+        if isinstance(result, dict) and result.get("result") not in (None, "success"):
+            logger.warning("Zulip: could not move %s into %r: %s", message_id, target, result.get("msg"))
+            return
+        logger.info("Zulip[trace] moved %s from %r into %r after a rename", message_id, posted_topic, target)
+
+    async def _advance_anchor(self, key: str, message_id: int) -> None:
+        """This reply is the new anchor. Add the mark first, then drop the old one."""
+        path = self._topic_table_path()
+        if path is None or self._client is None:
+            return
+        row = find_key(path, key)
+        old = int(row["anchor_message_id"]) if row else 0
+        logger.info(
+            "Zulip[trace] anchor key=%r reply=%s old=%s tracked=%s",
+            key, message_id, old, row is not None,
+        )
+        payload = {
+            "message_id": message_id,
+            "emoji_name": ANCHOR_EMOJI_NAME,
+            "emoji_code": ANCHOR_EMOJI_CODE,
+            "reaction_type": "unicode_emoji",
+        }
+        try:
+            result = await asyncio.to_thread(self._client.add_reaction, payload)
+        except Exception:
+            logger.warning("Zulip: anchor reaction was not added to %s", message_id, exc_info=True)
+            return
+        if isinstance(result, dict) and result.get("result") not in (None, "success"):
+            logger.warning("Zulip: anchor reaction was not added to %s: %s", message_id, result.get("msg"))
+            return
+        set_anchor(path, key, message_id)
+        if not old or old == message_id:
+            return
+        try:
+            await asyncio.to_thread(self._client.remove_reaction, {**payload, "message_id": old})
+        except Exception:
+            logger.debug("Zulip: anchor reaction was not removed from %s", old, exc_info=True)
+
+    async def _topic_message_ids(self, stream_name: str, topic: str) -> set[int]:
+        if not self._client or not stream_name:
+            return set()
+
+        def _fetch():
+            return self._client.get_messages({
+                "anchor": "newest",
+                "num_before": 500,
+                "num_after": 0,
+                "narrow": [["stream", stream_name], ["topic", topic]],
+                "apply_markdown": False,
+            })
+
+        try:
+            result = await asyncio.to_thread(_fetch)
+        except Exception:
+            logger.warning("Zulip: could not list messages in %r", topic, exc_info=True)
+            return set()
+        if not isinstance(result, dict) or result.get("result") == "error":
+            return set()
+        return {
+            int(message["id"])
+            for message in result.get("messages") or []
+            if isinstance(message, dict) and message.get("id")
+        }
+
+    async def _stream_session_chat_id(
+        self,
+        stream_id: int,
+        topic: str,
+        stream_name: str,
+        sender: str,
+        message_id: Any,
+    ) -> str:
+        fallback = _build_stream_chat_id(stream_id, topic)
+        path = self._topic_table_path()
+        if path is None or stream_id < 0 or not message_id:
+            return fallback
+        try:
+            anchor_id = int(message_id)
+        except (TypeError, ValueError):
+            return fallback
+        if find_topic(path, stream_id, topic, sender):
+            key = resolve_inbound(path, stream_id, topic, sender, anchor_id)
+            logger.info("Zulip[trace] inbound topic=%r known -> key=%r", topic, key)
+            return key
+        ids = await self._topic_message_ids(stream_name, topic)
+        ids.add(anchor_id)
+        key = resolve_inbound(path, stream_id, topic, sender, anchor_id, ids)
+        logger.info(
+            "Zulip[trace] inbound topic=%r unknown, %d msgs -> key=%r",
+            topic, len(ids), key,
+        )
+        return key
+
     async def send(
         self,
         chat_id: str,
@@ -965,7 +1151,9 @@ class ZulipAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
-        outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
+        outbound_chat_id = self._delivery_chat_id(chat_id, metadata)
+        if parse_session_key(chat_id) and outbound_chat_id == chat_id:
+            return SendResult(success=False, error="no stored topic for this session")
 
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH)
@@ -983,10 +1171,28 @@ class ZulipAdapter(BasePlatformAdapter):
             else:
                 return result
 
+        if self._is_tracked_session(chat_id) and last_id:
+            posted = _parse_stream_chat_id(outbound_chat_id)
+            if posted:
+                try:
+                    await self._relocate_if_renamed(chat_id, int(last_id), posted[1])
+                except (TypeError, ValueError):
+                    pass
+            try:
+                await self._advance_anchor(chat_id, int(last_id))
+            except (TypeError, ValueError):
+                logger.debug("Zulip: reply id %r is not an anchor", last_id)
+
         return SendResult(success=True, message_id=last_id)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Return chat name and type (dm/stream)."""
+        path = self._topic_table_path()
+        row = find_key(path, chat_id) if path is not None else None
+        if row is not None:
+            stream_name = self._stream_name_cache.get(int(row["stream_id"]), str(row["stream_id"]))
+            return {"name": f"#{stream_name} > {row['topic']}", "type": "stream"}
+
         # Try stream first.
         parsed = _parse_stream_chat_id(chat_id)
         if parsed:
@@ -1019,11 +1225,7 @@ class ZulipAdapter(BasePlatformAdapter):
             logger.debug("Zulip: send_typing called but no client yet for chat_id=%r", chat_id)
             return
 
-        outbound_chat_id = chat_id
-        thread_id = metadata.get("thread_id") if metadata else None
-        if thread_id and not _parse_stream_chat_id(chat_id):
-            if not is_dm_chat_id(chat_id) and not is_group_dm_chat_id(chat_id):
-                outbound_chat_id = f"{chat_id}:{thread_id}"
+        outbound_chat_id = self._delivery_chat_id(chat_id, metadata)
 
         request = self._build_typing_request(outbound_chat_id, op="start")
         if not request:
@@ -1059,11 +1261,7 @@ class ZulipAdapter(BasePlatformAdapter):
             logger.debug("Zulip: stop_typing called but no client yet for chat_id=%r", chat_id)
             return
 
-        outbound_chat_id = chat_id
-        thread_id = metadata.get("thread_id") if metadata else None
-        if thread_id and not _parse_stream_chat_id(chat_id):
-            if not is_dm_chat_id(chat_id) and not is_group_dm_chat_id(chat_id):
-                outbound_chat_id = f"{chat_id}:{thread_id}"
+        outbound_chat_id = self._delivery_chat_id(chat_id, metadata)
 
         request = self._build_typing_request(outbound_chat_id, op="stop")
         if not request:
@@ -1221,18 +1419,30 @@ class ZulipAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
-        outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
+        outbound_chat_id = self._delivery_chat_id(chat_id, metadata)
         formatted = self.format_message(content or heading)
         chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH)
         prompt_text = chunks[0] if chunks else str(heading)
         widget_content = _build_zform_widget_content(heading=heading, choices=choices)
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             self._do_send_message,
             outbound_chat_id,
             prompt_text,
             reply_to=reply_to,
             widget_content=widget_content,
         )
+        if result.success and self._is_tracked_session(chat_id) and result.message_id:
+            posted = _parse_stream_chat_id(outbound_chat_id)
+            if posted:
+                try:
+                    await self._relocate_if_renamed(chat_id, int(result.message_id), posted[1])
+                except (TypeError, ValueError):
+                    pass
+            try:
+                await self._advance_anchor(chat_id, int(result.message_id))
+            except (TypeError, ValueError):
+                logger.debug("Zulip: widget id %r is not an anchor", result.message_id)
+        return result
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render a dangerous-command approval prompt as Zulip zform buttons.
@@ -1884,6 +2094,7 @@ class ZulipAdapter(BasePlatformAdapter):
         parsed = _parse_stream_chat_id(chat_id)
         if parsed:
             stream_id, topic = parsed
+            logger.info("Zulip[trace] post chat_id=%r -> stream %s topic %r", chat_id, stream_id, topic)
             request = {
                 "type": "stream",
                 "to": str(stream_id),
@@ -2534,7 +2745,6 @@ class ZulipAdapter(BasePlatformAdapter):
         if msg_type_name == "stream":
             stream_id = message.get("stream_id", -1)
             topic = message.get("subject") or "(no topic)"
-            chat_id = _build_stream_chat_id(stream_id, topic)
             chat_type = "stream"
             chat_name = _resolve_stream_name(
                 message, stream_id, self._stream_name_cache
@@ -2542,6 +2752,9 @@ class ZulipAdapter(BasePlatformAdapter):
             chat_topic = topic
             user_id = sender_email
             user_name = sender_full_name
+            chat_id = await self._stream_session_chat_id(
+                stream_id, topic, chat_name, sender_email, message.get("id")
+            )
 
             # Picker clicks are plain messages and usually omit @mention.
             # Consume them before the mention gate so stream topics still work.
