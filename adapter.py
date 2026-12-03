@@ -211,6 +211,31 @@ _RECONNECT_JITTER = 0.2
 # Default per-stream cap for missed-message catch-up (see _run_missed_message_catchup).
 _CATCHUP_DEFAULT_MAX_MESSAGES = 100
 
+# Read timeout for one events long-poll. Zulip answers an idle poll with a
+# heartbeat well inside this, so a timeout means the connection is dead.
+_EVENT_POLL_TIMEOUT = 90.0
+
+
+class _ZulipQueueError(Exception):
+    """Event queue registration failed with a Zulip error response."""
+
+    def __init__(self, message: str, code: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _is_poll_timeout(exc: Exception) -> bool:
+    """A read timeout on a long-poll: re-poll, it is not a failure."""
+    return "Timeout" in type(exc).__name__
+
+
+def _is_bad_queue(result: dict[str, Any]) -> bool:
+    """The server no longer has our event queue."""
+    if result.get("code") == "BAD_EVENT_QUEUE_ID":
+        return True
+    # Servers older than the error ``code`` field only say it in ``msg``.
+    return str(result.get("msg") or "").startswith("Bad event queue id")
+
 
 def _is_retryable_error(exc: Exception) -> bool:
     """Determine if a Zulip event queue error is worth retrying.
@@ -694,15 +719,11 @@ class ZulipAdapter(BasePlatformAdapter):
         # The Zulip events API only delivers events from queue registration
         # onward, so a message that arrives while the gateway is down is never
         # seen by the live queue. When enabled, this adapter back-fills each
-        # known stream from a persisted watermark immediately before our
-        # wrapper calls ``call_on_each_event``: on boot, and when that call
-        # *returns* so the wrapper loop re-enters.
-        #
-        # SDK 0.9.1 handles ``BAD_EVENT_QUEUE_ID`` *inside* ``call_on_each_event``
-        # by registering a replacement queue without returning here. That inner
-        # re-register does not run this sweep. A message that arrives after the
-        # history snapshot and before queue registration can also be missed.
-        # Live events still go through ``_seen_events`` and mention gating.
+        # known stream from a persisted watermark right after every queue
+        # registration: on connect, and when an expired queue is replaced.
+        # Sweeping after registering means a message sent in between reaches
+        # both; ``_seen_events`` drops the repeat, and mention gating applies
+        # to replayed messages as to live ones.
         #
         # Default OFF on purpose: enabling it on a bot that has been offline for
         # a while replays the accumulated backlog (bounded by the per-stream
@@ -884,6 +905,7 @@ class ZulipAdapter(BasePlatformAdapter):
         self._consecutive_failures = 0
         self._event_thread = threading.Thread(
             target=self._run_event_queue,
+            args=(self._client,),
             name="zulip-event-queue",
             daemon=True,
         )
@@ -902,14 +924,11 @@ class ZulipAdapter(BasePlatformAdapter):
         with contextlib.suppress(Exception):
             self._release_platform_lock()
 
-        thread = self._event_thread
-        if thread is not None and thread.is_alive():
-            await asyncio.to_thread(thread.join, 10.0)
-            if thread.is_alive():
-                logger.warning(
-                    "Zulip: event-queue thread still alive after join; "
-                    "stale events are dropped by generation fence"
-                )
+        # No join: the reader is fenced by _event_generation from here on and
+        # holds its own client, so it cannot touch adapter state. It exits when
+        # its current poll returns (the server sends a heartbeat within 45s,
+        # and _EVENT_POLL_TIMEOUT caps a dead connection).
+        self._event_thread = None
 
         # Cancel any in-flight message-processing tasks that were
         # scheduled on the asyncio event loop.
@@ -2107,10 +2126,8 @@ class ZulipAdapter(BasePlatformAdapter):
         """Move a stream's watermark forward as messages flow (live or replayed).
 
         Called from :meth:`_on_zulip_event` for every stream message so the next
-        wrapper-level catch-up sweep resumes from a current position instead of
-        re-fetching already-seen messages.  No-op when catch-up is disabled.
-        SDK-internal queue replacement (``BAD_EVENT_QUEUE_ID``) does not run
-        that sweep.
+        catch-up sweep resumes from a current position instead of re-fetching
+        already-seen messages.  No-op when catch-up is disabled.
         """
         if not self._catchup_enabled:
             return
@@ -2124,9 +2141,9 @@ class ZulipAdapter(BasePlatformAdapter):
     def _run_missed_message_catchup(self, generation: Optional[int] = None) -> None:
         """Back-fill messages that arrived while the wrapper queue was down.
 
-        Runs synchronously in the event-queue thread immediately before our
-        wrapper calls ``call_on_each_event``. It does **not** run when SDK 0.9.1
-        replaces an expired queue inside that call. For each known stream:
+        Runs synchronously in the event-queue thread right after each queue
+        registration, including when an expired queue is replaced. For each
+        known stream:
 
         * **No stored watermark (first run):** record the newest message id as a
           baseline and back-fill nothing — a clean start never replays history.
@@ -2135,10 +2152,10 @@ class ZulipAdapter(BasePlatformAdapter):
           live events take, so ``_seen_events`` dedups any sweep/live overlap and
           mention-gating still applies.
 
-        A message that arrives after the history snapshot and before queue
-        registration can still be missed. Best-effort: any per-stream error is
-        logged and skipped so a transient failure never blocks the queue from
-        coming up.
+        The queue is already registered, so a message sent during the sweep is
+        delivered by the queue too and deduplicated. Best-effort: any
+        per-stream error is logged and skipped so a transient failure never
+        blocks the queue from coming up.
         """
         live = self._event_generation if generation is None else generation
         if not self._reader_is_current(live):
@@ -2206,61 +2223,85 @@ class ZulipAdapter(BasePlatformAdapter):
                     replayed, stream_name,
                 )
 
-    def _run_event_queue(self) -> None:
+    def _register_event_queue(self, client: Any) -> tuple[str, int]:
+        """Register a message event queue; return ``(queue_id, last_event_id)``."""
+        result = client.register(
+            event_types=["message"], narrow=[], apply_markdown=False,
+        )
+        if result.get("result") != "success" or not result.get("queue_id"):
+            raise _ZulipQueueError(
+                f"register failed: {result.get('msg') or result.get('result')}",
+                code=result.get("code"),
+            )
+        return str(result["queue_id"]), int(result.get("last_event_id", -1))
+
+    def _poll_event_queue(self, client: Any, queue_id: str, last_event_id: int) -> dict[str, Any]:
+        """One ``GET /events`` long-poll.
+
+        ``client.get_events`` retries its own read timeouts forever, so a dead
+        connection would never hand control back to :meth:`_run_event_queue`.
+        Calling the endpoint without ``longpolling`` makes a timeout raise
+        instead; the server sends a heartbeat well inside this window.
+        """
+        return client.call_endpoint(
+            url="events",
+            method="GET",
+            request={"queue_id": queue_id, "last_event_id": last_event_id},
+            timeout=_EVENT_POLL_TIMEOUT,
+        )
+
+    def _run_event_queue(self, client: Any = None) -> None:
         """Run the Zulip event queue in the current thread.
 
-        Uses ``call_on_each_event`` which internally handles long-polling
-        and basic reconnection.  Wraps with our own exponential backoff
-        for the cases where the Zulip client's internal retry gives up.
+        Registers a queue and long-polls it with ``get_events``. This is our
+        own loop rather than the SDK's ``call_on_each_event``, which never
+        returns: it swallows every error, so a reader from a previous connect
+        would keep polling (and keep its server queue alive) forever.
 
-        SDK 0.9.1 does not observe ``_closing``. Disconnect bumps
-        ``_event_generation`` and closes the HTTP session so stale callbacks
-        are dropped even if the SDK loop is still blocked in ``get_events``.
+        The loop checks ``_event_generation`` after every poll and exits once
+        :meth:`connect` or :meth:`disconnect` has bumped it. A poll returns
+        within ``_EVENT_POLL_TIMEOUT`` even on a dead connection, so a retired
+        reader is gone within that time.
 
-        The backoff sleep uses :pymeth:`threading.Event.wait` so that
-        :meth:`disconnect` can wake the thread immediately instead of
-        waiting for the full delay to elapse.
+        When the queue is (re-)registered, including after
+        ``BAD_EVENT_QUEUE_ID``, the opt-in catch-up sweep runs *after*
+        registration. A message sent in between is then in both the sweep and
+        the queue, and ``_seen_events`` drops the second copy.
+
+        ``client`` is this reader's own client; a reconnect replaces
+        ``self._client`` while a retired reader may still be finishing a poll.
         """
+        client = client if client is not None else self._client
+        if client is None:
+            return
+        generation = self._event_generation
         delay = _RECONNECT_BASE_DELAY
         self._consecutive_failures = 0
-        generation = self._event_generation
+        queue_id: Optional[str] = None
+        last_event_id = -1
 
-        while not self._closing and generation == self._event_generation:
-            # Opt-in catch-up before our wrapper (re-)enters the SDK loop.
-            # Does not cover SDK-internal BAD_EVENT_QUEUE_ID re-register.
-            if self._catchup_enabled:
-                self._run_missed_message_catchup(generation)
-                if not self._reader_is_current(generation):
-                    return
+        while self._reader_is_current(generation):
             try:
-                client = self._client
-                if client is None:
-                    return
-                client.call_on_each_event(
-                    lambda event, gen=generation: self._dispatch_zulip_event(event, gen),
-                    event_types=["message"],
-                    apply_markdown=False,
-                )
-                # ``call_on_each_event`` returned — server closed the
-                # event queue stream or the client hit an internal limit.
-                if not self._reader_is_current(generation):
-                    return
-                logger.info("Zulip: event queue stream ended — reconnecting")
-                self._consecutive_failures = 0
-                delay = _RECONNECT_BASE_DELAY
-                continue
+                if queue_id is None:
+                    queue_id, last_event_id = self._register_event_queue(client)
+                    logger.debug("Zulip: registered event queue %s", queue_id)
+                    if self._catchup_enabled:
+                        self._run_missed_message_catchup(generation)
+                    if not self._reader_is_current(generation):
+                        return
+                result = self._poll_event_queue(client, queue_id, last_event_id)
             except Exception as exc:
                 if not self._reader_is_current(generation):
                     return
-
-                self._consecutive_failures += 1
-                retryable = _is_retryable_error(exc)
-
-                if not retryable:
+                if _is_poll_timeout(exc):
+                    # No answer inside the poll window: re-poll the same queue.
+                    logger.debug("Zulip: event poll timed out; polling again")
+                    continue
+                if not _is_retryable_error(exc):
                     logger.error(
                         "Zulip: non-retryable error (attempt %d): %s — "
                         "stopping event queue",
-                        self._consecutive_failures,
+                        self._consecutive_failures + 1,
                         type(exc).__name__,
                     )
                     self._set_fatal_error(
@@ -2269,33 +2310,41 @@ class ZulipAdapter(BasePlatformAdapter):
                         retryable=False,
                     )
                     return
+                failure = f"{type(exc).__name__}: {exc}"
+            else:
+                if not self._reader_is_current(generation):
+                    return
+                if result.get("result") == "success":
+                    for event in result.get("events") or []:
+                        with contextlib.suppress(TypeError, ValueError):
+                            last_event_id = max(last_event_id, int(event.get("id", -1)))
+                        self._dispatch_zulip_event(event, generation)
+                    self._consecutive_failures = 0
+                    delay = _RECONNECT_BASE_DELAY
+                    continue
+                if _is_bad_queue(result):
+                    # The server dropped our queue (idle expiry or restart).
+                    # Register a new one; catch-up runs after that.
+                    logger.info("Zulip: event queue expired — registering a new one")
+                    queue_id = None
+                    continue
+                failure = str(result.get("msg") or result.get("result") or "unknown error")
 
-                logger.warning(
-                    "Zulip: event queue error (attempt %d): %s — "
-                    "reconnecting in %.0fs",
-                    self._consecutive_failures,
-                    type(exc).__name__,
-                    delay,
-                )
-
-            if not self._reader_is_current(generation):
-                return
-
+            self._consecutive_failures += 1
+            logger.warning(
+                "Zulip: event queue error (attempt %d): %s — reconnecting in %.0fs",
+                self._consecutive_failures,
+                failure,
+                delay,
+            )
             # Exponential backoff with jitter.
-            jitter = delay * _RECONNECT_JITTER * random.random()
-            sleep_time = delay + jitter
-            if self._consecutive_failures > 1:
-                logger.info(
-                    "Zulip: waiting %.1fs before reconnect attempt %d",
-                    sleep_time,
-                    self._consecutive_failures + 1,
-                )
+            sleep_time = delay + delay * _RECONNECT_JITTER * random.random()
             if self._shutdown_event.wait(timeout=sleep_time):
                 return  # Shutdown signal received during backoff.
             delay = min(delay * 2, _RECONNECT_MAX_DELAY)
 
     def _on_zulip_event(self, event: dict[str, Any]) -> None:
-        """Callback invoked by ``call_on_each_event`` for each event.
+        """Handle one event from the queue (or one replayed by catch-up).
 
         Runs in the event-queue thread.  Schedules the actual processing
         on the asyncio event loop via ``call_soon_threadsafe``.
