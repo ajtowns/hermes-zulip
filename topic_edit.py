@@ -193,12 +193,12 @@ def _home_chat_ids() -> list[str]:
 def _make_client():
     import zulip
 
-    from .search_tool import _get_zulip_credentials
+    from .search_tool import _get_zulip_credentials, _zulip_client
 
     site_url, bot_email, api_key = _get_zulip_credentials()
     if not site_url or not bot_email or not api_key:
         raise ValueError("Zulip credentials are incomplete; configure site_url, bot_email, and API key")
-    return zulip.Client(site=site_url, email=bot_email, api_key=api_key)
+    return _zulip_client(site_url, bot_email, api_key)
 
 
 def _api_error(result: dict, fallback: str) -> Optional[str]:

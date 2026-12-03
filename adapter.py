@@ -51,7 +51,7 @@ from gateway.platforms._shared import (
 )
 
 from .attachments import download_zulip_upload, extract_upload_paths
-from .credentials import config_flag, config_number, config_text
+from .credentials import client_tls_kwargs, config_flag, config_number, config_text, httpx_verify
 
 logger = logging.getLogger(__name__)
 
@@ -781,10 +781,7 @@ class ZulipAdapter(BasePlatformAdapter):
             "email": self._bot_email,
             "api_key": self._api_key,
         }
-        if self._cert_bundle:
-            kwargs["cert_bundle"] = self._cert_bundle
-        if self._allow_insecure:
-            kwargs["insecure"] = True
+        kwargs.update(client_tls_kwargs(self._cert_bundle, self._allow_insecure))
         return zulip.Client(**kwargs)
 
     def _close_zulip_http_session(self, client: Any) -> None:
@@ -846,10 +843,7 @@ class ZulipAdapter(BasePlatformAdapter):
             "email": self._bot_email,
             "api_key": self._api_key,
         }
-        if self._cert_bundle:
-            client_kwargs["cert_bundle"] = self._cert_bundle
-        if self._allow_insecure:
-            client_kwargs["insecure"] = True
+        client_kwargs.update(client_tls_kwargs(self._cert_bundle, self._allow_insecure))
 
         self._client = zulip.Client(**client_kwargs)
 
@@ -2458,6 +2452,7 @@ class ZulipAdapter(BasePlatformAdapter):
                     bot_email=self._bot_email,
                     api_key=self._api_key,
                     path=path,
+                    verify=httpx_verify(self._cert_bundle, self._allow_insecure),
                 )
                 local_paths.append(downloaded.path)
                 mime_types.append(downloaded.mime_type)

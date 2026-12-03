@@ -50,3 +50,33 @@ def zulip_tls(extra: dict | None = None) -> tuple[str, bool]:
         config_text(extra, "cert_bundle", "ZULIP_CERT_BUNDLE"),
         config_flag(extra, "allow_insecure", "ZULIP_ALLOW_INSECURE", False),
     )
+
+def client_tls_kwargs(cert_bundle: str, insecure: bool) -> dict:
+    """Keyword args for ``zulip.Client``.
+
+    Always pass ``insecure``: when it is omitted the SDK reads
+    ``ZULIP_ALLOW_INSECURE`` from the process env itself, which ignores the
+    profile scope and rejects anything but "true"/"false" (so "0" or "no",
+    which we accept, would stop the client being built).
+    """
+    kwargs: dict = {"insecure": bool(insecure)}
+    if cert_bundle:
+        kwargs["cert_bundle"] = cert_bundle
+    return kwargs
+
+
+def httpx_verify(cert_bundle: str, insecure: bool):
+    """``verify=`` for httpx.
+
+    The bundle is added to the system CAs rather than replacing them: a realm
+    that stores uploads in S3 hands out signed URLs on a public host.
+    """
+    if insecure:
+        return False
+    if cert_bundle:
+        import ssl
+
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=cert_bundle)
+        return context
+    return True

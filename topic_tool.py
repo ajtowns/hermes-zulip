@@ -212,9 +212,10 @@ async def zulip_send_topic_message(
     try:
         import zulip
         from .adapter import _standalone_send_zulip
+        from .search_tool import _zulip_client
 
         site_url, bot_email, api_key, config, send_config = _load_zulip_tool_config()
-        client = zulip.Client(site=site_url, email=bot_email, api_key=api_key)
+        client = _zulip_client(site_url, bot_email, api_key, send_config)
         stream_result = client.get_stream_id(stream)
         if stream_result.get("result") != "success" or stream_result.get("stream_id") is None:
             raise ValueError(stream_result.get("msg") or f"Zulip stream {stream!r} was not found")

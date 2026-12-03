@@ -13,7 +13,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import unquote
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ async def download_zulip_upload(
     api_key: str,
     path: str,
     max_bytes: int = MAX_UPLOAD_DOWNLOAD_BYTES,
+    verify: Any = True,
 ) -> DownloadedUpload:
     """Fetch one upload through Zulip's authenticated temporary-URL API.
 
@@ -96,7 +97,7 @@ async def download_zulip_upload(
     from gateway.platforms.base import cache_media_bytes
 
     filename = upload_filename(path)
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, verify=verify) as client:
         signed_response = await client.get(
             f"{site_url.rstrip('/')}/api/v1{path}",
             auth=(bot_email, api_key),
@@ -164,7 +165,13 @@ async def zulip_download_attachment(
     except ImportError:
         return json.dumps({"error": "zulip package not installed"})
 
-    from .search_tool import _get_session_narrow, _get_zulip_credentials
+    from .credentials import httpx_verify
+    from .search_tool import (
+        _get_session_narrow,
+        _get_zulip_credentials,
+        _get_zulip_tls,
+        _zulip_client,
+    )
 
     site_url, bot_email, api_key = _get_zulip_credentials()
     if not site_url or not bot_email or not api_key:
@@ -195,7 +202,7 @@ async def zulip_download_attachment(
     if in_zulip_session and session_narrow is None:
         return json.dumps({"error": "Could not determine the current Zulip conversation"})
 
-    client = zulip.Client(site=site_url, email=bot_email, api_key=api_key)
+    client = _zulip_client(site_url, bot_email, api_key)
     try:
         result = client.get_messages({
             "anchor": str(message_id),
@@ -237,6 +244,7 @@ async def zulip_download_attachment(
             bot_email=bot_email,
             api_key=api_key,
             path=paths[attachment_index],
+            verify=httpx_verify(*_get_zulip_tls()),
         )
     except Exception as exc:
         logger.warning("Zulip attachment download failed for message %s: %s", message_id, exc)

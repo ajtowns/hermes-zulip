@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-from .credentials import zulip_secret as _zsecret
+from .credentials import client_tls_kwargs, zulip_secret as _zsecret, zulip_tls
 
 # Hermes outbound long replies are split by BasePlatformAdapter.truncate_message
 # into multiple Zulip messages ending with " (i/n)" (see gateway/platforms/base.py).
@@ -39,6 +39,31 @@ _SEARCH_OPERATOR_RE = re.compile(
 )
 
 
+def _load_platform_config() -> Any:
+    try:
+        from gateway.config import Platform, load_gateway_config
+
+        return load_gateway_config().platforms.get(Platform("zulip"))
+    except Exception:
+        return None
+
+
+def _get_zulip_tls(platform_config: Any = None) -> tuple[str, bool]:
+    """``(cert_bundle, insecure)`` for the tools, read the same way as the adapter."""
+    if platform_config is None:
+        platform_config = _load_platform_config()
+    return zulip_tls(getattr(platform_config, "extra", None) or {})
+
+
+def _zulip_client(site_url: str, bot_email: str, api_key: str, platform_config: Any = None):
+    import zulip
+
+    return zulip.Client(
+        site=site_url, email=bot_email, api_key=api_key,
+        **client_tls_kwargs(*_get_zulip_tls(platform_config)),
+    )
+
+
 def _get_zulip_credentials(platform_config: Any = None) -> tuple[str, str, str]:
     """Return Zulip ``(site_url, bot_email, api_key)`` from the profile scope, then config."""
     site_url = _zsecret("ZULIP_SITE_URL", "").rstrip("/")
@@ -46,12 +71,7 @@ def _get_zulip_credentials(platform_config: Any = None) -> tuple[str, str, str]:
     api_key = _zsecret("ZULIP_API_KEY", "")
 
     if platform_config is None:
-        try:
-            from gateway.config import Platform, load_gateway_config
-
-            platform_config = load_gateway_config().platforms.get(Platform("zulip"))
-        except Exception:
-            platform_config = None
+        platform_config = _load_platform_config()
 
     if platform_config:
         extra = platform_config.extra or {}
@@ -242,7 +262,7 @@ def zulip_search_messages(
     # Resolve anchor.
     anchor_value: Any = anchor if anchor else "newest"
 
-    client = zulip.Client(site=site_url, email=bot_email, api_key=api_key)
+    client = _zulip_client(site_url, bot_email, api_key)
     try:
         result = client.get_messages({
             "anchor": anchor_value,
