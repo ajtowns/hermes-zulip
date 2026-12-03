@@ -163,7 +163,7 @@ def _seed_topic_session(
     return session_id
 
 
-def zulip_send_topic_message(
+async def zulip_send_topic_message(
     stream: Optional[str] = None,
     topic: Optional[str] = None,
     message: Optional[str] = None,
@@ -211,7 +211,6 @@ def zulip_send_topic_message(
 
     try:
         import zulip
-        from model_tools import _run_async
         from .adapter import _standalone_send_zulip
 
         site_url, bot_email, api_key, config, send_config = _load_zulip_tool_config()
@@ -221,9 +220,7 @@ def zulip_send_topic_message(
             raise ValueError(stream_result.get("msg") or f"Zulip stream {stream!r} was not found")
         stream_id = int(stream_result["stream_id"])
 
-        result = _run_async(
-            _standalone_send_zulip(send_config, f"{stream_id}:{topic}", message)
-        )
+        result = await _standalone_send_zulip(send_config, f"{stream_id}:{topic}", message)
         if not isinstance(result, dict) or not result.get("success"):
             raise ValueError((result or {}).get("error") or "Zulip send failed")
     except Exception as exc:
@@ -290,8 +287,8 @@ _ZULIP_SEND_TOPIC_SCHEMA = {
 }
 
 
-def _handle_zulip_send_topic_message(args, **_kw):
-    return zulip_send_topic_message(
+async def _handle_zulip_send_topic_message(args, **_kw):
+    return await zulip_send_topic_message(
         stream=args.get("stream"),
         topic=args.get("topic"),
         message=args.get("message"),
@@ -308,5 +305,6 @@ def register_zulip_topic_message_tool(ctx) -> None:
         schema=_ZULIP_SEND_TOPIC_SCHEMA,
         handler=_handle_zulip_send_topic_message,
         check_fn=_check_zulip_search_requirements,
+        is_async=True,
         emoji="✉️",
     )

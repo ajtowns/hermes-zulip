@@ -55,6 +55,15 @@ from .credentials import config_flag, config_number, config_text
 
 logger = logging.getLogger(__name__)
 
+# copied from clarify_tool
+_RECOMMENDED_LABEL = "(Recommended)"
+def _strip_recommended(text: str) -> str:
+    """Remove the recommendation label so presentation never leaks into ``user_response``."""
+    stripped = str(text).strip()
+    if stripped.casefold().endswith(_RECOMMENDED_LABEL.casefold()):
+        return stripped[: -len(_RECOMMENDED_LABEL)].strip()
+    return stripped
+
 # Zulip's standard server limit is 10,000 Unicode code points. Self-hosted
 # realms may configure a different limit; keep Hermes at the standard maximum
 # so normal responses arrive as one message whenever the realm permits it.
@@ -1572,7 +1581,6 @@ class ZulipAdapter(BasePlatformAdapter):
             from approval.clarify_gateway import mark_awaiting_text
         except ImportError:  # hermes before the approval package move
             from tools.clarify_gateway import mark_awaiting_text
-        from tools.clarify_tool import strip_recommended
 
         mark_awaiting_text(clarify_id)
         # "(Recommended)" is a text-UI affordance appended upstream to the first
@@ -1580,7 +1588,7 @@ class ZulipAdapter(BasePlatformAdapter):
         # click reply, so strip it at the presentation boundary.  Matching still
         # resolves either form: clarify_gateway._match_label() strips both sides
         # before comparing, and _clean_answer strips the locked answer.
-        labels = [strip_recommended(str(choice)) for choice in choices]
+        labels = [_strip_recommended(str(choice)) for choice in choices]
         choice_rows = [
             {
                 "short_name": str(index),
@@ -2877,8 +2885,8 @@ def interactive_setup() -> None:
         suffix = " [keep current]" if existing else ""
         try:
             if secret:
-                from hermes_cli.secret_prompt import masked_secret_prompt
-                value = masked_secret_prompt(f"{label}{suffix}: ")
+                from hermes_cli.cli_output import prompt
+                value = prompt(f"{label}{suffix}: ", password=True)
             else:
                 value = input(f"{label}{suffix}: ").strip()
         except (EOFError, KeyboardInterrupt):
